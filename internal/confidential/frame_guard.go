@@ -16,6 +16,7 @@ import (
 const (
 	maxEncryptedResponseFrame = 64 << 20
 	maxProblemResponseBody    = 64 << 10
+	maxUnencryptedExcerpt     = 512
 )
 
 type guardingTransport struct {
@@ -47,11 +48,50 @@ func (t *guardingTransport) RoundTrip(request *http.Request) (*http.Response, er
 	if len(responseNonces) == 1 && response.Body != nil {
 		response.Body = &frameGuardReader{source: response.Body}
 	}
-	if response.StatusCode == http.StatusUnprocessableEntity &&
-		isMediaType(response.Header.Get("Content-Type"), protocol.ProblemJSONMediaType) && response.Body != nil {
+	keyMismatch := response.StatusCode == http.StatusUnprocessableEntity &&
+		isMediaType(response.Header.Get("Content-Type"), protocol.ProblemJSONMediaType)
+	if keyMismatch && response.Body != nil {
 		response.Body = &boundedReadCloser{source: response.Body, remaining: maxProblemResponseBody}
 	}
+	// An encrypted request whose reply has no nonce was answered by something
+	// in front of the Gateway's EHBP handler (an edge, a load balancer or an
+	// early rejection). EHBP would only report the missing header, so describe
+	// what actually answered. The key-mismatch reply is the one exception: the
+	// EHBP client needs it to re-verify.
+	if len(responseNonces) == 0 && !keyMismatch && request.Header.Get(protocol.EncapsulatedKeyHeader) != "" {
+		return nil, unencryptedReplyError(response)
+	}
 	return response, nil
+}
+
+// unencryptedReplyError consumes and closes response. It never sees request
+// or response plaintext: the reply was not encrypted to begin with.
+func unencryptedReplyError(response *http.Response) error {
+	var excerpt []byte
+	if response.Body != nil {
+		excerpt, _ = io.ReadAll(io.LimitReader(response.Body, maxUnencryptedExcerpt))
+		_ = response.Body.Close()
+	}
+	details := []string{}
+	for _, name := range []string{"Content-Type", "Server", "Retry-After", "Cf-Ray"} {
+		if value := response.Header.Get(name); value != "" {
+			details = append(details, fmt.Sprintf("%s=%s", name, singleLine(value)))
+		}
+	}
+	message := fmt.Sprintf("Gateway replied without EHBP encryption: HTTP %d", response.StatusCode)
+	if len(details) > 0 {
+		message += " (" + strings.Join(details, ", ") + ")"
+	}
+	if text := singleLine(string(excerpt)); text != "" {
+		message += ": " + text
+	}
+	return errors.New(message)
+}
+
+func singleLine(value string) string {
+	return strings.Join(strings.FieldsFunc(value, func(r rune) bool {
+		return r < 0x20 || r == 0x7f || r == ' '
+	}), " ")
 }
 
 func canonicalResponseNonce(encoded string) bool {

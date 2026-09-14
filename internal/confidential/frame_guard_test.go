@@ -111,6 +111,114 @@ func TestGuardRejectsMalformedOrDuplicateResponseNonce(t *testing.T) {
 	}
 }
 
+func TestGuardDescribesUnencryptedReplyToEncryptedRequest(t *testing.T) {
+	closed := false
+	response := &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header: http.Header{
+			"Content-Type": {"text/html"},
+			"Server":       {"cloudflare"},
+			"Retry-After":  {"5"},
+			"Cf-Ray":       {"8f00aa-MAD"},
+		},
+		Body: &closeRecorder{
+			Reader: strings.NewReader("<html>\n  <title>Rate limited</title>\n" + strings.Repeat("x", 2*maxUnencryptedExcerpt)),
+			closed: &closed,
+		},
+	}
+	transport := GuardEHBPResponses(&staticRoundTripper{response: response})
+	_, err := transport.RoundTrip(encryptedRequest(t))
+	if err == nil {
+		t.Fatal("RoundTrip() error = nil, want unencrypted reply error")
+	}
+	for _, want := range []string{
+		"without EHBP encryption",
+		"HTTP 429",
+		"Content-Type=text/html",
+		"Server=cloudflare",
+		"Retry-After=5",
+		"Cf-Ray=8f00aa-MAD",
+		"<html> <title>Rate limited</title>",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Errorf("error %q spans several lines", err)
+	}
+	if len(err.Error()) > 2*maxUnencryptedExcerpt {
+		t.Errorf("error is %d bytes, want the body excerpt capped", len(err.Error()))
+	}
+	if !closed {
+		t.Error("response body was not closed")
+	}
+}
+
+func TestGuardPassesKeyMismatchAndUnencryptedRequests(t *testing.T) {
+	tests := []struct {
+		name     string
+		response *http.Response
+		request  func(*testing.T) *http.Request
+	}{
+		{
+			name: "key mismatch keeps EHBP re-verification",
+			response: &http.Response{
+				StatusCode: http.StatusUnprocessableEntity,
+				Header:     http.Header{"Content-Type": {protocol.ProblemJSONMediaType}},
+				Body:       io.NopCloser(strings.NewReader(`{"title":"key configuration mismatch"}`)),
+			},
+			request: encryptedRequest,
+		},
+		{
+			name: "request that was never encrypted",
+			response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+			},
+			request: func(t *testing.T) *http.Request {
+				request, err := http.NewRequest(http.MethodGet, "https://gateway.example/v1/models", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return request
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			transport := GuardEHBPResponses(&staticRoundTripper{response: test.response})
+			got, err := transport.RoundTrip(test.request(t))
+			if err != nil {
+				t.Fatalf("RoundTrip() error = %v, want the response passed through", err)
+			}
+			if got.StatusCode != test.response.StatusCode {
+				t.Fatalf("status = %d, want %d", got.StatusCode, test.response.StatusCode)
+			}
+		})
+	}
+}
+
+func encryptedRequest(t *testing.T) *http.Request {
+	request, err := http.NewRequest(http.MethodPost, "https://gateway.example", strings.NewReader("ciphertext"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set(protocol.EncapsulatedKeyHeader, strings.Repeat("ab", 32))
+	return request
+}
+
+type closeRecorder struct {
+	io.Reader
+	closed *bool
+}
+
+func (r *closeRecorder) Close() error {
+	*r.closed = true
+	return nil
+}
+
 func frame(payload []byte) []byte {
 	result := make([]byte, 4+len(payload))
 	binary.BigEndian.PutUint32(result, uint32(len(payload)))
