@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -573,6 +574,55 @@ func TestOutboundGatewayRedirectIsNeverFollowed(t *testing.T) {
 	}
 	if gatewayCalls.Load() != 1 || targetCalls.Load() != 0 {
 		t.Fatalf("gateway calls = %d, redirect target calls = %d, target body = %v", gatewayCalls.Load(), targetCalls.Load(), targetBody.Load())
+	}
+}
+
+func TestUnencryptedGatewayReplyIsLoggedWithItsStatus(t *testing.T) {
+	serverIdentity, err := identity.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "rate limited at the edge")
+	}))
+	defer edge.Close()
+
+	wireClient := &http.Client{
+		Transport: confidential.GuardEHBPResponses(edge.Client().Transport),
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return errors.New("redirects are not allowed")
+		},
+	}
+	client, err := confidential.NewClient(edge.URL+attestation.ConfidentialEndpoint,
+		&fakeEvidenceVerifier{key: serverIdentity.MarshalPublicKey()}, wireClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	handler, err := NewHandler(client, log.New(&logs, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := httptest.NewServer(handler)
+	defer local.Close()
+
+	response := postJSON(t, local.URL+LocalChatEndpoint, `{"prompt":"`+promptCanary+`"}`, "Bearer key")
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, response.Body)
+	if response.StatusCode != http.StatusBadGateway {
+		t.Fatalf("local response status = %d, want 502", response.StatusCode)
+	}
+	for _, want := range []string{"without EHBP encryption", "HTTP 429", "Retry-After=5", "rate limited at the edge"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("proxy log %q does not contain %q", logs.String(), want)
+		}
+	}
+	if strings.Contains(logs.String(), promptCanary) {
+		t.Fatalf("proxy log leaked the prompt: %q", logs.String())
 	}
 }
 
