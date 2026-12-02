@@ -194,7 +194,11 @@ http://nexus-proofs.dappnode.private:3301/v1
   Gateway.
 - With a model whose id starts with `private/`, that continues past the
   Gateway: those are served over an attested, encrypted transport that fails
-  closed, so the prompt is protected end to end.
+  closed, so the prompt is protected end to end. The SDK asks the Gateway for
+  this (`require_attested_inference`) inside the encrypted request, based on
+  the model id alone. A change to the model catalog can't turn it off: the
+  Gateway then refuses the request, and nothing is sent. The verification
+  page marks these requests `private`.
 - Prompt and response content is not written to verification history or logs.
 
 The machine running the SDK remains trusted. Request metadata, including

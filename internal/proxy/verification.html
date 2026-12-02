@@ -319,7 +319,7 @@ function renderRequests(data) {
     + rows.map(row => {
       const ok = row.outcome === "encrypted";
       return "<tr><td>" + time(row.started_at) + "</td>"
-        + '<td class="mono">' + esc(row.id.slice(0, 8)) + (row.streaming ? " <span class=\"pill ok\">stream</span>" : "") + "</td>"
+        + '<td class="mono">' + esc(row.id.slice(0, 8)) + (row.streaming ? " <span class=\"pill ok\">stream</span>" : "") + (row.attested_inference ? " <span class=\"pill ok\">private</span>" : "") + "</td>"
         + '<td><span class="pill ' + (ok ? "ok" : "bad") + '">' + (ok ? "encrypted" : "failed") + "</span>"
         + (row.failure ? '<div class="detail" style="color:var(--ink-dim);font-size:12px">' + esc(row.failure) + "</div>" : "") + "</td>"
         + "<td>" + bytes(row.request_bytes) + "</td>"

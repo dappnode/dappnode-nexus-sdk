@@ -75,6 +75,9 @@ type Request struct {
 	RequestBytes  int       `json:"request_bytes"`
 	ResponseBytes int64     `json:"response_bytes"`
 	Streaming     bool      `json:"streaming"`
+	// AttestedInference is set when the request asked that only attested
+	// code read the prompt (a private model).
+	AttestedInference bool `json:"attested_inference"`
 }
 
 // Ledger is safe for concurrent use.
