@@ -59,6 +59,30 @@ type envelope struct {
 	RequestID     string          `json:"request_id"`
 	IssuedAt      string          `json:"issued_at"`
 	Request       json.RawMessage `json:"request"`
+	// RequireAttestedInference asks the Gateway to let only attested code read
+	// the prompt: the Gateway enclave and a provider whose attestation it
+	// verifies. It is inside the encrypted body, so nothing on the way can
+	// remove it. See requiresAttestedInference.
+	RequireAttestedInference bool `json:"require_attested_inference,omitempty"`
+}
+
+// privateModelPrefix starts the id of every private model. Its requests ask
+// the Gateway for attested inference, whatever the model catalog says, so a
+// catalog change can't quietly send a private model's prompt to a provider
+// that can read it: the Gateway refuses the request instead.
+const privateModelPrefix = "private/"
+
+// requiresAttestedInference reports whether a chat request names a private
+// model. It reads the model field the way the Gateway does, so both see the
+// same model.
+func requiresAttestedInference(requestBody []byte) bool {
+	var request struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(requestBody, &request) != nil {
+		return false // The Gateway rejects a request it can't read.
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(request.Model)), privateModelPrefix)
 }
 
 // Handler forwards ordinary local OpenAI requests over an attested EHBP
@@ -168,11 +192,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusInternalServerError, "local proxy failed to prepare request", "api_error")
 		return
 	}
+	attested := requiresAttestedInference(requestBody)
 	encodedEnvelope, err := json.Marshal(envelope{
-		SchemaVersion: envelopeSchemaVersion,
-		RequestID:     requestID,
-		IssuedAt:      h.now().UTC().Format(time.RFC3339Nano),
-		Request:       append(json.RawMessage(nil), requestBody...),
+		SchemaVersion:            envelopeSchemaVersion,
+		RequestID:                requestID,
+		IssuedAt:                 h.now().UTC().Format(time.RFC3339Nano),
+		Request:                  append(json.RawMessage(nil), requestBody...),
+		RequireAttestedInference: attested,
 	})
 	if err != nil {
 		h.logger.Printf("encode confidential request envelope: %v", err)
@@ -182,10 +208,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	started := h.now()
 	record := ledger.Request{
-		ID:           requestID,
-		StartedAt:    started.UTC(),
-		Outcome:      ledger.OutcomeFailed,
-		RequestBytes: len(requestBody),
+		ID:                requestID,
+		StartedAt:         started.UTC(),
+		Outcome:           ledger.OutcomeFailed,
+		RequestBytes:      len(requestBody),
+		AttestedInference: attested,
 	}
 	defer func() {
 		record.DurationMS = h.now().Sub(started).Milliseconds()
